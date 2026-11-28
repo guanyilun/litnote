@@ -23,7 +23,10 @@ cp "$LITNOTE/template/diagrams/weighted-mean.svg" "$PROJ/diagrams/weighted-mean.
 fill "$LITNOTE/template/readme.org"             "$PROJ/readme.org"
 fill "$LITNOTE/template/note/NAME.org"          "$PROJ/note/$NAME.org"
 fill "$LITNOTE/template/analysis/NAME.org"      "$PROJ/analysis/$NAME.org"
-[ -e "$PROJ/CLAUDE.md" ] || fill "$LITNOTE/template/CLAUDE.md" "$PROJ/CLAUDE.md"
+# AGENTS.md is read by most coding agents; CLAUDE.md links to it for the
+# ones that look for that name.  An existing file of either name is kept.
+[ -e "$PROJ/AGENTS.md" ] || fill "$LITNOTE/template/AGENTS.md" "$PROJ/AGENTS.md"
+[ -e "$PROJ/CLAUDE.md" ] || [ -L "$PROJ/CLAUDE.md" ] || ln -s AGENTS.md "$PROJ/CLAUDE.md"
 ln -s "$LITNOTE/bin/note" "$PROJ/bin/note"
 [ -e "$PROJ/.gitignore" ] || cp "$LITNOTE/template/gitignore" "$PROJ/.gitignore"
 echo "created $PROJ (litnote $(git -C "$LITNOTE" describe --always --dirty 2>/dev/null))"

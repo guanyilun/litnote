@@ -4,7 +4,7 @@
 ;;
 ;; These cover how a note's engine is chosen and set up, with emacs-jupyter
 ;; stubbed out; running blocks on a real kernel is checked by hand with a
-;; scaffolded project (see CLAUDE.md).
+;; scaffolded project (see AGENTS.md).
 
 (require 'ert)
 (require 'cl-lib)

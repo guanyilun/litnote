@@ -73,7 +73,7 @@ or readability scores are required.
 
 The scaffold demonstrates this with a weighted mean, its input contract,
 and checks of equal weighting and translation. The full authoring and
-review guide is in =doc/claude-project.md=. These presentation requirements
+review guide is in =doc/agent-guide.md=. These presentation requirements
 apply to explanatory notes; working analyses have the lighter requirements
 above.
 
@@ -116,7 +116,7 @@ Expensive steps go around this loop:
    does not establish that they were reviewed or understood.
 7. *Review*: open the page, leave comments in the right margin, and use
    /Copy open/ or /Export .org/.  The comments go back as edits to the
-   notes (by you, or by Claude given the exported file), and the loop
+   notes (by you, or by a coding agent given the exported file), and the loop
    starts again.
 
 The rules that keep this honest (code only in notes, explanations only in
@@ -132,8 +132,8 @@ mkdir -p out/example && python bin/example.py > out/example/example.txt
 make
 #+end_src
 
-This writes =Makefile=, =readme.org=, =CLAUDE.md=, an explanatory algorithm
-in =note/<name>.org= and an importing investigation in =analysis/<name>.org=,
+This writes =Makefile=, =readme.org=, =AGENTS.md= (with =CLAUDE.md= a link
+to it), an explanatory algorithm in =note/<name>.org= and an importing investigation in =analysis/<name>.org=,
 and links =bin/note=. Run the example before rendering its included report.
 The index links to the individual documents. =RUN_NOTES= defaults in the
 scaffold to =analysis/<name>.org=; extend it in dependency order as needed.
@@ -164,7 +164,7 @@ replace the aggregate document with index links. Check the run plan with
   Short sentences with one idea each, no chains of semicolons and nested
   parentheses, the takeaway first in a results paragraph, terms defined in
   plain words, and numbers said in words when that helps ("about a
-  third").  The full guide is "Writing the prose" in =doc/claude-project.md=.
+  third").  The full guide is "Writing the prose" in =doc/agent-guide.md=.
 - *Explanation and implementation together.* Choose block boundaries by
   conceptual responsibility. Put rationale beside the relevant code or link
   explicitly to it. Blocks sharing a =:tangle= path concatenate in order;
@@ -261,19 +261,29 @@ Comments button opens the panel:
 - *Export .org* downloads all of them (TODO/DONE) and *Import* reads such a
   file back.
 
-* Working with Claude
+* Working with coding agents
 
-=doc/claude-project.md= is the same workflow written as instructions for an
-agent: the loop, the rules, how to act on exported review comments, the
-pitfalls, and what "done" means.  Each project's =CLAUDE.md= imports it
-with =@/path/to/litnote/doc/claude-project.md= and adds only what is
-specific to the project (environment, job submission, data), so changing
-the guide here changes it for every project.  =CLAUDE.md= at the top of
-this repo is for work on litnote itself.
+=doc/agent-guide.md= is the same workflow written as instructions for a
+coding agent (Claude Code, Codex, agent-sh, or another): the loop, the
+rules, how to act on exported review comments, the pitfalls, and what
+"done" means.  Each project's =AGENTS.md= names the guide by its path,
+=/path/to/litnote/doc/agent-guide.md=, and adds only what is specific to the
+project (environment, job submission, data), so changing the guide here
+changes it for every project.  The same line carries an =@= import for
+agents that expand those (Claude Code); others read the path and open the
+file.  =CLAUDE.md= is a link to =AGENTS.md=, so agents that look for either
+name read the same instructions.  =AGENTS.md= at the top of this repo is
+for work on litnote itself.
 
-When Claude Code runs on another machine and reaches the project over ssh,
-the import cannot be followed; point that machine's =CLAUDE.md= at the
-project's, to be read over ssh at the start of a session.
+Projects made before the rename have a =CLAUDE.md= importing
+=doc/claude-project.md=; that file now forwards to the guide, so they keep
+working.  To make such a project agent-neutral, rename its =CLAUDE.md= to
+=AGENTS.md=, change the import to the line in =template/AGENTS.md=, and
+link =CLAUDE.md= to it.
+
+When the agent runs on another machine and reaches the project over ssh,
+the guide's path cannot be followed; point that machine's instructions at
+the project's, to be read over ssh at the start of a session.
 
 * The notes daemon
 
@@ -354,8 +364,8 @@ on its next =make=.
 | =py/=                         | html post-processing and the checks                   |
 | =bin/note=, =bin/litnote-new= | daemon wrapper, project scaffolding                   |
 | =template/=                   | files =litnote-new= fills in                          |
-| =doc/claude-project.md=       | the workflow as instructions for Claude               |
-| =CLAUDE.md=                   | instructions for changing litnote itself              |
+| =doc/agent-guide.md=          | the workflow as instructions for coding agents        |
+| =AGENTS.md=                   | instructions for changing litnote itself              |
 
 Projects use the checkout in place, so a change here reaches every project
 on its next =make=.  =make litnote-version= prints the commit a project

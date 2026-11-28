@@ -1,9 +1,11 @@
 # @NAME@
 
-@TITLE@. A litnote project: the working rules are in the shared guide,
-imported here.
+@TITLE@. A litnote project. Before working, read the shared guide with
+the working rules, `@LITNOTE@/doc/agent-guide.md`:
+@@LITNOTE@/doc/agent-guide.md
 
-@@LITNOTE@/doc/claude-project.md
+`CLAUDE.md` is a link to this file, so every coding agent reads the same
+instructions.
 
 ## This project
 
