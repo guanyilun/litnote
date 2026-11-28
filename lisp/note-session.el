@@ -39,8 +39,19 @@
 
 (require 'org)
 (require 'ob-python)
-(load (expand-file-name "babel-setup.el"
-                        (file-name-directory (or load-file-name buffer-file-name))) nil t)
+(require 'json)
+
+(eval-and-compile
+  (defconst ns/--lisp-dir
+    (file-name-directory (or load-file-name
+                             (bound-and-true-p byte-compile-current-file)
+                             buffer-file-name))
+    "Directory of this file and its companions."))
+
+(load (expand-file-name "babel-setup.el" ns/--lisp-dir) nil t)
+;; Cheap: only advice registered for when emacs-jupyter loads, plus the
+;; availability check.  emacs-jupyter itself loads with the jupyter engine.
+(require 'litnote-jupyter-setup (expand-file-name "jupyter-setup.el" ns/--lisp-dir))
 
 (defvar ns/file nil "Note currently held open by this daemon.")
 
@@ -71,6 +82,235 @@ flag avoids find-file-noselect's \"changed on disk\" query, and binding
       (let ((revert-without-query (list (regexp-quote ns/file))))
         (revert-buffer t t t)))
     buf))
+
+;;; ---------------------------------------------------------------- engines
+;;
+;; Python blocks run on one of two engines:
+;;
+;;   jupyter  a Jupyter kernel, through emacs-jupyter.  The sturdier one: a
+;;            failing block reports its traceback, a long block cannot wedge
+;;            a comint buffer, and the kernel can live on another machine
+;;            (:session /ssh:host:name) while the note stays local.
+;;   python   ob-python's comint session, litnote's original engine, with
+;;            babel-setup.el's traceback fix.
+;;
+;; A note chooses with a keyword line:  #+LITNOTE_BACKEND: jupyter  (or
+;; python).  Without one, `ns/default-engine' decides.  Its default, `auto',
+;; picks jupyter when it can run the note's interpreter as a kernel --
+;; emacs-jupyter is installed with its ZMQ module and a local `jupyter'
+;; command, and the interpreter (the :python header argument, as for
+;; ob-python) can import ipykernel -- and python otherwise.  An existing note
+;; therefore runs exactly as before until its environment gains ipykernel.
+;; A remote session name always means jupyter.
+;;
+;; Blocks stay `python' blocks with either engine: emacs-jupyter's src-block
+;; override reroutes their execution, so tangling, export and the checks see
+;; no difference.  A local note's kernel runs the note's interpreter through
+;; a kernelspec litnote writes under ~/.cache/litnote/jupyter, with
+;; plain-text tracebacks and matplotlib's agg backend, as under ob-python:
+;; figures are written by code, not displayed.  A remote note names the
+;; host's kernelspec with :kernel (default python3).
+;;
+;; Execution is always synchronous here, whatever :async says: the staleness
+;; hashes record what has run, so a block must have finished when its
+;; command returns.
+
+;; emacs-jupyter loads only with the jupyter engine.
+(defvar jupyter-current-client)
+(defvar org-babel-jupyter-session-clients)
+(defvar org-babel-default-header-args:python)
+(declare-function jupyter-eval "jupyter-client")
+(declare-function jupyter-kernelspecs "jupyter-kernelspec")
+(declare-function org-babel-jupyter-session-key "ob-jupyter")
+(declare-function org-babel-jupyter-make-language-alias "ob-jupyter")
+(declare-function org-babel-jupyter-override-src-block "ob-jupyter")
+(declare-function org-babel-jupyter-restore-src-block "ob-jupyter")
+
+(defvar ns/default-engine 'auto
+  "Engine for notes without a #+LITNOTE_BACKEND: line.
+`auto' (jupyter when the note's interpreter has ipykernel, else python),
+`jupyter' or `python'.")
+
+(defvar ns/engine nil "Engine of the note held open: `jupyter' or `python'.")
+(defvar ns/engine-reason nil "Why `ns/engine' was chosen, for `ns/status'.")
+
+(defvar ns/kernelspec-dir
+  (expand-file-name "litnote/jupyter/" (or (getenv "XDG_CACHE_HOME") "~/.cache"))
+  "Jupyter data directory holding the kernelspecs written for local notes.
+It is added to JUPYTER_PATH in this daemon, so its kernels/ are listed.")
+
+(defvar ns/--ipykernel-cache (make-hash-table :test #'equal)
+  "Interpreter -> t or :no: whether it can import ipykernel.")
+
+(defvar ns/--overridden nil
+  "Non-nil while python blocks are rerouted to emacs-jupyter.")
+
+(defvar ns/--default-kernel nil
+  "The :kernel this file put into python's default header arguments.")
+
+(defun ns/--keyword (name)
+  "Value of the #+NAME: keyword line in the current buffer, or nil."
+  (let ((v (cadr (assoc name (org-collect-keywords (list name))))))
+    (and v (string-trim v))))
+
+(defun ns/--explicit-params ()
+  "Header arguments the note itself gives its first session block.
+Properties and the block's own line only, without org-babel's language
+defaults: those change when the engine changes, and the choice must not
+depend on its own outcome."
+  (save-excursion
+    (goto-char (point-min))
+    (let (found)
+      (while (and (not found) (ignore-errors (org-babel-next-src-block) t))
+        (let* ((el (org-element-at-point))
+               (lang (org-element-property :language el))
+               (params (apply #'org-babel-merge-params
+                              (append (org-babel-params-from-properties lang t)
+                                      (list (org-babel-parse-header-arguments
+                                             (or (org-element-property :parameters el) "")
+                                             t)))))
+               (s (cdr (assq :session params))))
+          (when (and s (not (equal s "none")))
+            (setq found params))))
+      found)))
+
+(defun ns/--session-params ()
+  "Full header arguments of the note's first session block, defaults included.
+This is what org-babel itself evaluates the block with."
+  (save-excursion
+    (goto-char (point-min))
+    (let (found)
+      (while (and (not found) (ignore-errors (org-babel-next-src-block) t))
+        (let* ((params (nth 2 (org-babel-get-src-block-info t)))
+               (s (cdr (assq :session params))))
+          (when (and s (not (equal s "none")))
+            (setq found params))))
+      found)))
+
+(defun ns/--interpreter (params)
+  "The python ob-python would run for PARAMS."
+  (or (cdr (assq :python params))
+      (bound-and-true-p org-babel-python-command)
+      (bound-and-true-p python-shell-interpreter)
+      "python3"))
+
+(defun ns/--ipykernel-p (python)
+  "Non-nil when PYTHON can import ipykernel.  Cached per daemon."
+  (let ((v (gethash python ns/--ipykernel-cache)))
+    (unless v
+      (setq v (if (eq 0 (ignore-errors
+                          (process-file python nil nil nil "-c" "import ipykernel")))
+                  t :no))
+      (puthash python v ns/--ipykernel-cache))
+    (eq v t)))
+
+(defun ns/--choose-engine ()
+  "Return (ENGINE . REASON) for the note in the current buffer."
+  (let* ((kw (ns/--keyword "LITNOTE_BACKEND"))
+         (choice (if kw (intern (downcase kw)) ns/default-engine))
+         (params (ns/--explicit-params))
+         (session (cdr (assq :session params)))
+         (python (ns/--interpreter params)))
+    (pcase choice
+      ('python
+       (cons 'python (if kw "#+LITNOTE_BACKEND" "ns/default-engine")))
+      ('jupyter
+       (unless (litnote-jupyter-available-p)
+         (error "jupyter engine requested but emacs-jupyter, its ZMQ module \
+or a local `jupyter' command is missing"))
+       (cons 'jupyter (if kw "#+LITNOTE_BACKEND" "ns/default-engine")))
+      ('auto
+       (cond ((not (litnote-jupyter-available-p))
+              (cons 'python "auto: emacs-jupyter, its ZMQ module or a local jupyter command is missing"))
+             ((and session (file-remote-p session))
+              (cons 'jupyter "auto: remote session"))
+             ((ns/--ipykernel-p python)
+              (cons 'jupyter (format "auto: %s has ipykernel" python)))
+             (t
+              (cons 'python (format "auto: %s has no ipykernel" python)))))
+      (_ (error "#+LITNOTE_BACKEND must be jupyter or python, not %S" kw)))))
+
+(defun ns/--local-kernel (python)
+  "Name of a kernelspec that runs PYTHON, written under `ns/kernelspec-dir'."
+  (let* ((py (if (file-name-absolute-p python)
+                 python
+               (or (executable-find python) python)))
+         (name (concat "litnote-" (substring (secure-hash 'sha1 py) 0 10)))
+         (dir (expand-file-name (concat "kernels/" name) ns/kernelspec-dir))
+         (file (expand-file-name "kernel.json" dir))
+         (json (json-encode
+                `((argv . [,py "-m" "ipykernel_launcher" "-f" "{connection_file}"
+                               "--InteractiveShell.colors=nocolor"])
+                  (display_name . ,(concat "litnote " py))
+                  (language . "python")
+                  (env . ((MPLBACKEND . "agg"))))))
+         (stale nil))
+    (unless (and (file-exists-p file)
+                 (equal json (with-temp-buffer
+                               (insert-file-contents file) (buffer-string))))
+      (make-directory dir t)
+      (with-temp-file file (insert json))
+      (setq stale t))
+    (let ((path (getenv "JUPYTER_PATH"))
+          (data (directory-file-name (expand-file-name ns/kernelspec-dir))))
+      (unless (member data (and path (split-string path path-separator)))
+        (setenv "JUPYTER_PATH" (if path (concat data path-separator path) data))
+        (setq stale t)))
+    (when stale
+      (jupyter-kernelspecs default-directory 'refresh))
+    name))
+
+(defun ns/--set-default-kernel (kernel)
+  "Make KERNEL python's default :kernel, without touching jupyter-python's."
+  (setq ns/--default-kernel kernel)
+  (setq org-babel-default-header-args:python
+        (cons (cons :kernel kernel)
+              (assq-delete-all :kernel
+                               (copy-alist org-babel-default-header-args:python)))))
+
+(defun ns/--use-engine (engine params)
+  "Set org-babel up to run python blocks on ENGINE.
+PARAMS are the note's explicit header arguments."
+  (pcase engine
+    ('jupyter
+     (require 'ob-jupyter)
+     (unless (fboundp 'org-babel-execute:jupyter-python)
+       (org-babel-jupyter-make-language-alias nil "python"))
+     (unless ns/--overridden
+       (org-babel-jupyter-override-src-block "python")
+       (setq ns/--overridden t))
+     (let ((session (cdr (assq :session params))))
+       (unless (cdr (assq :kernel params))
+         (ns/--set-default-kernel
+          (if (and session (file-remote-p session))
+              "python3"
+            (ns/--local-kernel (ns/--interpreter params)))))))
+    ('python
+     (when ns/--overridden
+       (org-babel-jupyter-restore-src-block "python")
+       (setq ns/--overridden nil
+             ns/--default-kernel nil)))))
+
+(defun ns/--ensure-engine ()
+  "Choose the note's engine and set org-babel up for it.
+Call in the note buffer, before anything runs code."
+  (let ((choice (ns/--choose-engine)))
+    (setq ns/engine (car choice)
+          ns/engine-reason (cdr choice))
+    (ns/--use-engine ns/engine (ns/--explicit-params))
+    ns/engine))
+
+(defun ns/--execute-index (i)
+  "Execute block I synchronously, whatever its :async says."
+  (save-excursion
+    (goto-char (nth 0 (nth i (ns/--blocks))))
+    (org-babel-execute-src-block nil nil '((:async . "no")))))
+
+(defun ns/--execute-indices (indices)
+  "Execute the blocks at INDICES, in that order, on the note's engine."
+  (ns/--ensure-engine)
+  (dolist (i indices)
+    (ns/--execute-index i)))
 
 ;;; ---------------------------------------------------------------- staleness
 
@@ -203,13 +443,8 @@ Each execution inserts or rewrites a results node and so moves every block
 below it, which is why the block list is rebuilt on each step rather than
 walked once."
   (let* ((n (length (ns/--blocks)))
-         (to (or to n))
-         (i from))
-    (while (< i to)
-      (save-excursion
-        (goto-char (nth 0 (nth i (ns/--blocks))))
-        (org-babel-execute-src-block))
-      (setq i (1+ i)))
+         (to (or to n)))
+    (ns/--execute-indices (number-sequence from (1- to)))
     (ns/--save-hashes (mapcar (lambda (b) (nth 2 b)) (ns/--blocks)))
     (save-buffer)
     (- to from)))
@@ -290,10 +525,7 @@ This trusts you that nothing above HEADING matters.  When you are not sure,
 `ns/run-stale' works the dependency out instead of assuming."
   (with-current-buffer (ns/--buffer)
     (let ((indices (ns/--subtree-block-indices heading)))
-      (save-excursion
-        (goto-char (point-min))
-        (re-search-forward (concat "^\\*+ " (regexp-quote heading) "\\s-*$"))
-        (org-babel-execute-subtree))
+      (ns/--execute-indices indices)
       (ns/--refresh-hashes-for indices)
       (save-buffer)
       (format "ran %d block(s) under %S" (length indices) heading))))
@@ -315,12 +547,69 @@ at the top of the note (with no session) does not hide it."
                     found))))
       (and name (get-buffer (format "*%s*" name))))))
 
+(defun ns/--jupyter-client ()
+  "The note's live emacs-jupyter client, or nil.
+Looked up the way ob-jupyter files it: by the session block's :session and
+:kernel, so it is the very kernel the note's blocks ran in."
+  (with-current-buffer (ns/--buffer)
+    (when (and (eq (ns/--ensure-engine) 'jupyter)
+               (boundp 'org-babel-jupyter-session-clients))
+      (let* ((params (ns/--session-params))
+             (key (and params (org-babel-jupyter-session-key params t))))
+        (and key (gethash key org-babel-jupyter-session-clients))))))
+
+(defconst ns/--jupyter-py-wrapper "\
+def __ns_py(src):
+    import contextlib, io, traceback
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            exec(compile(src, '<ns/py>', 'exec'), globals())
+        except BaseException:
+            traceback.print_exc(file=out)
+    class Output:
+        def __repr__(self):
+            return out.getvalue()
+    return Output()
+__ns_py(__import__('base64').b64decode('%s').decode('utf-8'))"
+  "Runs code in the kernel's namespace and returns everything it printed.
+The code travels base64-encoded, so no quoting can break it.  As with
+babel-setup.el, a traceback is part of the output rather than lost.")
+
+(defun ns/--jupyter-alive-p (client)
+  "Non-nil when CLIENT's kernel answers within a few seconds.
+Asked directly rather than through `jupyter-alive-p': for an org client
+that goes through `jupyter-kernel', which builds a kernel from its
+arguments and, given a client, asks for a kernelspec in the minibuffer --
+a question a daemon can never answer."
+  (and client
+       (condition-case nil
+           (let ((jupyter-current-client client))
+             (with-timeout (5 nil)
+               (equal (jupyter-eval "1") "1")))
+         (error nil))))
+
+(defun ns/--jupyter-py (client code)
+  "Evaluate CODE in CLIENT's kernel; return what it printed."
+  (let ((jupyter-current-client client))
+    (jupyter-eval
+     (format ns/--jupyter-py-wrapper
+             (base64-encode-string (encode-coding-string code 'utf-8) t)))))
+
 (defun ns/py (code)
   "Evaluate CODE in the note's existing python session; return its stdout."
-  (let ((buf (ns/session-buffer)))
-    (unless buf
-      (error "No live session; run (ns/run-all) first"))
-    (org-babel-python-evaluate-session buf code 'output)))
+  (with-current-buffer (ns/--buffer)
+    (pcase (ns/--ensure-engine)
+      ('jupyter
+       (let ((client (ns/--jupyter-client)))
+         (unless (ns/--jupyter-alive-p client)
+           (error "No live session; run (ns/run-all) first"))
+         (ns/--jupyter-py client code)))
+      (_
+       (let ((buf (ns/session-buffer)))
+         (unless buf
+           (error "No live session; run (ns/run-all) first"))
+         (org-babel-python-evaluate-session buf code 'output))))))
 
 (defun ns/py-file (path)
   "Evaluate the python in PATH in the note's session; return its stdout.
@@ -343,10 +632,10 @@ Blocks have to be named for this to reach them."
             (when (equal (nth 3 b) name) (setq hit i))
             (setq i (1+ i)))
           (unless hit (error "No block named %S" name))
-          (push hit indices))
-        (save-excursion
-          (org-babel-goto-named-src-block name)
-          (org-babel-execute-src-block)))
+          (push hit indices)))
+      ;; Pushed in reverse; run in the order the names were given.
+      (setq indices (nreverse indices))
+      (ns/--execute-indices indices)
       (ns/--refresh-hashes-for indices)
       (save-buffer)
       (format "ran %d named block(s)" (length names)))))
@@ -359,23 +648,38 @@ the cheap setup sections a later one depends on."
   (with-current-buffer (ns/--buffer)
     (let ((indices '()))
       (dolist (h headings)
-        (setq indices (append indices (ns/--subtree-block-indices h)))
-        (save-excursion
-          (goto-char (point-min))
-          (re-search-forward (concat "^\\*+ " (regexp-quote h) "\\s-*$"))
-          (org-babel-execute-subtree)))
+        (setq indices (append indices (ns/--subtree-block-indices h))))
+      (ns/--execute-indices indices)
       (ns/--refresh-hashes-for indices)
       (save-buffer)
       (format "ran %d block(s) across %d section(s)"
               (length indices) (length headings)))))
 
 (defun ns/status ()
-  "Report whether the session is alive and what it is holding."
-  (let ((buf (ns/session-buffer)))
-    (format "file=%s session=%s alive=%s"
-            (file-name-nondirectory (or ns/file "none"))
-            (if buf (buffer-name buf) "none")
-            (and buf (process-live-p (get-buffer-process buf))))))
+  "Report whether the session is alive, what it is holding, and on which engine."
+  (let* ((engine (condition-case err
+                     (and ns/file (with-current-buffer (ns/--buffer)
+                                    (ns/--ensure-engine)))
+                   (error (setq ns/engine-reason (error-message-string err))
+                          nil)))
+         (file (file-name-nondirectory (or ns/file "none")))
+         (tail (format " engine=%s (%s)" (or engine "none")
+                       (or ns/engine-reason "no note open"))))
+    (if (eq engine 'jupyter)
+        (let ((client (ns/--jupyter-client)))
+          (concat (format "file=%s session=%s alive=%s"
+                          file
+                          (or (cdr (assq :session (with-current-buffer (ns/--buffer)
+                                                    (ns/--session-params))))
+                              "none")
+                          (and (ns/--jupyter-alive-p client) t))
+                  tail))
+      (let ((buf (ns/session-buffer)))
+        (concat (format "file=%s session=%s alive=%s"
+                        file
+                        (if buf (buffer-name buf) "none")
+                        (and buf (process-live-p (get-buffer-process buf))))
+                tail)))))
 
 (provide 'note-session)
 ;;; note-session.el ends here

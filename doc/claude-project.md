@@ -189,6 +189,9 @@ bin/note py 'print(x)'      # a one-off in the same interpreter
 - When a step becomes expensive (a slurm job, a long run), move it to a
   tangled script and include its output instead; don't leave the session
   busy for minutes, and never submit batch jobs from a block.
+- The session runs on a Jupyter kernel or on ob-python; `bin/note status`
+  says which and why. Commands and results are the same on both. Don't add
+  or change a `#+LITNOTE_BACKEND:` line unless the user asks.
 
 ## Writing the prose
 

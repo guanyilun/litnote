@@ -292,6 +292,38 @@ bin/note stop
 =lisp/babel-setup.el= makes python tracebacks show up in =#+RESULTS:=
 instead of an empty result.
 
+** Engines: Jupyter or ob-python
+
+Python blocks run on one of two engines.  The /jupyter/ engine runs them on
+a Jupyter kernel through emacs-jupyter: a failing block reports its full
+traceback, and the kernel can run on another machine while the note stays
+local.  The /python/ engine is ob-python's comint session, as before.  The
+blocks stay =python= blocks either way, so tangling, export and the checks
+are unaffected.
+
+A note picks one with a keyword line, =#+LITNOTE_BACKEND: jupyter= or
+=#+LITNOTE_BACKEND: python=.  Without it the choice is automatic: jupyter
+when emacs-jupyter (with its ZMQ module and a local =jupyter= command) is
+installed and the note's interpreter can import =ipykernel=, otherwise
+python.  An existing note keeps its engine until its environment gains
+=ipykernel= (=pip install ipykernel= in the project's venv opts it in).
+=bin/note status= names the engine and why it was chosen.
+
+The kernel runs the interpreter given by the =:python= header argument, as
+ob-python does, through a kernelspec written under =~/.cache/litnote/jupyter=
+with plain-text tracebacks and matplotlib's =agg= backend: figures are saved
+by code and included, as before.  For a kernel on another machine, give the
+session a remote name and, if needed, the host's kernelspec:
+
+#+begin_src org
+,#+PROPERTY: header-args:python :session /ssh:host:x :kernel python3 :results output
+#+end_src
+
+The host needs =jupyter= and =ipykernel= on the PATH TRAMP uses there.
+Blocks always run synchronously under =bin/note=, whatever =:async= says.
+=lisp/jupyter-setup.el= holds the emacs-jupyter fixes this needs; it can also
+be loaded from an Emacs configuration for interactive use.
+
 * Installing
 
 Clone the repo once per machine; projects use the checkout in place, so
@@ -318,6 +350,7 @@ on its next =make=.
 | =lisp/review-comments.html=   | the comment layer (CSS + JS) injected into every page |
 | =lisp/note-session.el=        | daemon side of =bin/note=                             |
 | =lisp/babel-setup.el=         | visible python tracebacks                             |
+| =lisp/jupyter-setup.el=       | emacs-jupyter fixes for the jupyter engine            |
 | =py/=                         | html post-processing and the checks                   |
 | =bin/note=, =bin/litnote-new= | daemon wrapper, project scaffolding                   |
 | =template/=                   | files =litnote-new= fills in                          |
