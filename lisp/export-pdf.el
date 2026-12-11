@@ -67,6 +67,8 @@
          ("\\subsubsection{%s}" . "\\subsubsection*{%s}")
          ("\\paragraph{%s}" . "\\paragraph*{%s}"))))
 
+(defvar note/journal nil "The journal settings of the document being exported, or nil (see Journal papers below).")
+
 (defun note/latex-label (colour text)
   (format "\\par\\noindent{\\sffamily\\scriptsize\\textcolor{%s}{%s}}\\nopagebreak\n" colour text))
 
@@ -119,24 +121,35 @@ characters at footnotesize, 114 at scriptsize, 160 at tiny."
 (defun note/absolute-image (path info)
   "PATH made absolute against the directory of the note being exported.
 LaTeX runs from the project root, so a path relative to the note would
-otherwise resolve against the wrong directory."
-  (if (file-name-absolute-p path)
-      path
-    (expand-file-name path (file-name-directory (plist-get info :input-file)))))
+otherwise resolve against the wrong directory.  LaTeX cannot include an SVG:
+an .svg path is replaced by the .pdf of the same name, which must exist."
+  (let ((absolute (if (file-name-absolute-p path)
+                      path
+                    (expand-file-name path (file-name-directory (plist-get info :input-file))))))
+    (if (string-suffix-p ".svg" absolute)
+        (let ((pdf (concat (file-name-sans-extension absolute) ".pdf")))
+          (unless (file-exists-p pdf)
+            (error "LaTeX cannot include %s: make %s from it first" absolute pdf))
+          pdf)
+      absolute)))
 
 (defun note/latex-frames (orig link info)
   "A figure with frames or a swipe pair: every image, stacked and labelled.
-Relative image paths are made absolute first (`note/absolute-image')."
-  (let* ((absolute (org-element-copy link))
-         (_ (org-element-put-property absolute :path
-                                      (note/absolute-image (org-element-property :path link) info)))
-         (figure (funcall orig absolute info))
+Relative image paths are made absolute first (`note/absolute-image').  The
+path is changed on the link itself, then restored: ox-latex floats an image
+with a caption only when the link is the paragraph's one object, by identity."
+  (let* ((original (org-element-property :path link))
+         (figure (unwind-protect
+                     (progn (org-element-put-property link :path (note/absolute-image original info))
+                            (funcall orig link info))
+                   (org-element-put-property link :path original)))
+         (absolute-path (note/absolute-image original info))
          (attr (org-export-read-attribute :attr_html (org-export-get-parent-element link)))
          (frames (plist-get attr :data-frames))
          (swipe (plist-get attr :data-swipe))
          (absolutes (lambda (list) (mapcar (lambda (p) (note/absolute-image p info)) (split-string list " " t))))
-         (images (cond (frames (cons (org-element-property :path absolute) (funcall absolutes frames)))
-                       (swipe (cons (org-element-property :path absolute) (funcall absolutes swipe)))))
+         (images (cond (frames (cons absolute-path (funcall absolutes frames)))
+                       (swipe (cons absolute-path (funcall absolutes swipe)))))
          (labels (split-string (or (plist-get attr (if frames :data-labels :data-swipe-labels)) "") "|")))
     (if (and images (string-match "\\\\includegraphics\\(\\[[^]]*\\]\\)?{[^}]*}" figure))
         (let ((options (format "[width=\\linewidth,height=%.2f\\textheight,keepaspectratio]"
@@ -158,7 +171,9 @@ Relative image paths are made absolute first (`note/absolute-image')."
 
 (defun note/latex-table (orig table contents info)
   "A table wider than the page becomes a tabularx at the line width whose
-columns wrap; the widest columns get the most room."
+columns wrap; the widest columns get the most room.  Not in a journal
+paper, whose class clashes with tabularx: there the table stays a tabular
+in a smaller font, shrunk to the line width only if it is wider."
   (let ((latex (funcall orig table contents info))
         (widths nil))
     (org-element-map table 'table-row
@@ -170,7 +185,7 @@ columns wrap; the widest columns get the most room."
                 (if (nth i widths) (setcar (nthcdr i widths) (max n (nth i widths)))
                   (setq widths (append widths (list n)))))
               (setq i (1+ i)))))))
-    (if (and widths (> (apply #'+ widths) 95)
+    (if (and widths (> (apply #'+ widths) 95) (not note/journal)
              (string-match "\\\\begin{tabular}{\\([lcr|]+\\)}" latex))
         (let* ((total (float (apply #'+ widths)))
                (n (length widths))
@@ -180,11 +195,138 @@ columns wrap; the widest columns get the most room."
                                 widths "")))
           (setq latex (replace-match (concat "\\begin{tabularx}{\\linewidth}{" spec "}") t t latex))
           (replace-regexp-in-string "\\\\end{tabular}" "\\end{tabularx}" latex t t))
-      latex)))
+      (if note/journal
+          (replace-regexp-in-string
+           "\\\\end{tabular}" "\\end{tabular}}"
+           (replace-regexp-in-string
+            "\\\\begin{tabular}"
+            "\\footnotesize\n\\resizebox{\\ifdim\\width>\\linewidth\\linewidth\\else\\width\\fi}{!}{\\begin{tabular}"
+            latex t t)
+           t t)
+        latex))))
 (advice-add 'org-latex-table :around #'note/latex-table)
+
+;;; Journal papers.  A document whose #+LATEX_CLASS is not "article" (e.g.
+;;; aastex701 for an AAS journal) is typeset with that class instead of the
+;;; note layout: pdflatex, a minimal preamble, plain listings.  It reads
+;;;   #+LATEX_CLASS: aastex701        #+LATEX_CLASS_OPTIONS: [twocolumn]
+;;;   #+AUTHOR: ...                   #+AFFILIATION: ...  (one line per affiliation)
+;;;   #+EMAIL: ...  (AASTeX 7 requires one per author)
+;;;   #+LATEX_BIBLIOGRAPHY_STYLE: aasjournalv7  (citations through natbib)
+;;; A top-level heading "Abstract" becomes the abstract environment; with the
+;;; twocolumn option, figures and tables span both columns.  Non-ASCII
+;;; characters are mapped to LaTeX (`note/journal-characters'); an unmapped
+;;; one stops the export and names it (exit status 1, no backtrace).
+
+(defconst note/journal-characters
+  '(("±" . "\\ensuremath{\\pm}") ("−" . "\\ensuremath{-}") ("∥" . "\\ensuremath{\\parallel}") ("⊥" . "\\ensuremath{\\perp}")
+    ("×" . "\\ensuremath{\\times}") ("°" . "\\ensuremath{^\\circ}") ("≈" . "\\ensuremath{\\approx}")
+    ("≤" . "\\ensuremath{\\leq}") ("≥" . "\\ensuremath{\\geq}") ("∼" . "\\ensuremath{\\sim}")
+    ("→" . "\\ensuremath{\\rightarrow}") ("χ" . "\\ensuremath{\\chi}") ("ν" . "\\ensuremath{\\nu}")
+    ("Δ" . "\\ensuremath{\\Delta}") ("σ" . "\\ensuremath{\\sigma}") ("φ" . "\\ensuremath{\\phi}")
+    ("μ" . "\\ensuremath{\\mu}") ("ϖ" . "\\ensuremath{\\varpi}") ("ψ" . "\\ensuremath{\\psi}")
+    ("α" . "\\ensuremath{\\alpha}") ("β" . "\\ensuremath{\\beta}") ("θ" . "\\ensuremath{\\theta}")
+    ("û" . "\\ensuremath{\\hat u}") ("·" . "\\ensuremath{\\cdot}") ("′" . "\\ensuremath{'}")
+    ("⁻" . "\\ensuremath{^{-}}") ("⁰" . "\\ensuremath{^{0}}") ("¹" . "\\ensuremath{^{1}}")
+    ("²" . "\\ensuremath{^{2}}") ("³" . "\\ensuremath{^{3}}") ("⁴" . "\\ensuremath{^{4}}")
+    ("⁵" . "\\ensuremath{^{5}}") ("⁶" . "\\ensuremath{^{6}}") ("⁷" . "\\ensuremath{^{7}}")
+    ("⁸" . "\\ensuremath{^{8}}") ("⁹" . "\\ensuremath{^{9}}") ("₀" . "\\ensuremath{_{0}}")
+    ("’" . "'") ("‘" . "`") ("“" . "``") ("”" . "''") ("–" . "--") ("—" . "---")
+    ("…" . "\\ldots{}") ("\u00A0" . "~"))
+  "Characters pdflatex cannot print as they are, and their LaTeX.")
+
+(defun note/journal-settings ()
+  "The journal settings of the current buffer, or nil for a note."
+  (let* ((keywords (org-collect-keywords '("LATEX_CLASS" "AFFILIATION" "EMAIL" "LATEX_BIBLIOGRAPHY_STYLE")))
+         (class (cadr (assoc "LATEX_CLASS" keywords))))
+    (when (and class (not (equal class "article")))
+      (list :class class
+            :affiliations (cdr (assoc "AFFILIATION" keywords))
+            :email (cadr (assoc "EMAIL" keywords))
+            :bibstyle (cadr (assoc "LATEX_BIBLIOGRAPHY_STYLE" keywords))))))
+
+(defun note/journal-setup (journal)
+  "Make ox-latex typeset JOURNAL's class instead of the note layout."
+  (setq note/journal journal
+        org-latex-compiler "pdflatex"
+        org-latex-listings nil
+        org-latex-default-packages-alist
+        '(("T1" "fontenc" t) ("" "graphicx" t) ("" "amsmath" t) ("" "amssymb" t))
+        org-latex-packages-alist nil
+        org-latex-hyperref-template ""
+        org-latex-title-command
+        (concat "\\title{%t}\n\\author{%a}\n"
+                (if (plist-get journal :email)
+                    (format "\\email{%s}\n" (replace-regexp-in-string "%" "%%" (plist-get journal :email)))
+                  "")
+                (mapconcat (lambda (a) (format "\\affiliation{%s}\n" a))
+                           (plist-get journal :affiliations) "")))
+  (add-to-list 'org-latex-classes
+               (list (plist-get journal :class)
+                     (format "\\documentclass{%s}\n[DEFAULT-PACKAGES]\n[PACKAGES]\n[EXTRA]"
+                             (plist-get journal :class))
+                     '("\\section{%s}" . "\\section*{%s}")
+                     '("\\subsection{%s}" . "\\subsection*{%s}")
+                     '("\\subsubsection{%s}" . "\\subsubsection*{%s}")))
+  (require 'oc-natbib)
+  (setq org-cite-export-processors
+        `((latex natbib ,(or (plist-get journal :bibstyle) "plainnat")) (t basic))))
+
+(defun note/journal-headline (orig headline contents info)
+  "In a journal paper, a top-level heading named Abstract is the abstract environment."
+  (if (and note/journal
+           (= (org-element-property :level headline) 1)
+           (string-equal (downcase (org-element-property :raw-value headline)) "abstract"))
+      (format "\\begin{abstract}\n%s\\end{abstract}\n" (or contents ""))
+    (funcall orig headline contents info)))
+(advice-add 'org-latex-headline :around #'note/journal-headline)
+
+(defun note/journal-final (output backend info)
+  "Finish a journal paper's LaTeX: \\title and \\author only once, after
+\\begin{document}; no \\date, table of contents or References heading (the class
+writes one); no hand-written section
+numbers (\"2. Data\"), since the class numbers sections; bibliography
+paths absolute, since BibTeX runs in the build folder; floats across both columns in a two-column
+layout; non-ASCII characters mapped, an unmapped one an error."
+  (when (and note/journal (org-export-derived-backend-p backend 'latex))
+    (let ((start (string-match "\\\\begin{document}" output)))
+      (setq output (concat (replace-regexp-in-string
+                            "^\\\\\\(author\\|title\\|date\\){\\(?:.\\|\n\\)*?}\n" "" (substring output 0 start))
+                           (substring output start))))
+    (setq output (replace-regexp-in-string "^\\\\tableofcontents\n" "" output t t))
+    (setq output (replace-regexp-in-string
+                  "^\\\\section\\*?{References}\n\\(\\\\label{[^}]*}\n\\)?\\(\\(?:.\\|\n\\)*?\\\\bibliographystyle\\)"
+                  "\\2" output t))
+    (setq output (replace-regexp-in-string
+                  "^\\\\bibliography{\\([^}]*\\)}"
+                  (lambda (match)
+                    (format "\\bibliography{%s}"
+                            (mapconcat (lambda (bib)
+                                         (file-name-sans-extension
+                                          (expand-file-name bib (file-name-directory (plist-get info :input-file)))))
+                                       (split-string (match-string 1 match) ",") ",")))
+                  output t t))
+    (setq output (replace-regexp-in-string
+                  "\\(\\\\\\(?:sub\\)*section\\*?{\\)[0-9]+\\(?:\\.[0-9]+\\)*\\.? +" "\\1" output))
+    (when (string-match-p "twocolumn" (or (plist-get info :latex-class-options) ""))
+      (setq output (replace-regexp-in-string
+                    "\\\\\\(begin\\|end\\){\\(figure\\|table\\)}" "\\\\\\1{\\2*}" output)))
+    (setq output (replace-regexp-in-string "F\u0304" "\\ensuremath{\\bar F}" output t t))
+    (dolist (pair note/journal-characters)
+      (setq output (replace-regexp-in-string (regexp-quote (car pair)) (cdr pair) output t t)))
+    (let ((left (delete-dups (seq-filter (lambda (c) (> c 127)) (string-to-list output)))))
+      (when left
+        (message "journal export: no LaTeX for %s; add them to note/journal-characters"
+                 (mapconcat (lambda (c) (format "%c (U+%04X)" c c)) left ", "))
+        (kill-emacs 1)))
+    (setq output (concat "% !TEX program = pdflatex\n" output)))
+  output)
+(add-to-list 'org-export-filter-final-output-functions #'note/journal-final)
 
 (defun note/export-latex (file)
   (find-file file)
+  (let ((journal (note/journal-settings)))
+    (when journal (note/journal-setup journal)))
   (message "exported %s" (org-latex-export-to-latex)))
 
 (provide 'export-pdf)

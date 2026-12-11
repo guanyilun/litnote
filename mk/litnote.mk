@@ -73,15 +73,17 @@ endef
 $(foreach s,$(SRC),$(eval $(call ln_export_rule,$(s))))
 
 # PDF of one document (lisp/export-pdf.el): org writes X.tex next to the
-# source, latexmk -xelatex builds it in a scratch folder under $(OUTDIR), and
-# the PDF moves beside the HTML.  Not part of `make': ask for the file.
+# source, latexmk builds it in a scratch folder under $(OUTDIR), and the PDF
+# moves beside the HTML.  Not part of `make': ask for the file.  A note builds
+# with XeLaTeX; a journal paper's .tex starts "% !TEX program = pdflatex".
 LN_PDF_EL := $(LITNOTE)/lisp/export-pdf.el $(LITNOTE)/lisp/export-note.el
 define ln_pdf_rule
 $(call ln_pdf,$(1)): $(1) $(LN_PDF_EL) | $(OUTDIR)
 	$$(EMACS) -Q --batch -l $(LITNOTE)/lisp/export-pdf.el \
 	  --eval '(setq note/legacy-flat $(if $(ln_flat),t,nil))' --eval '(note/export-latex "$(1)")'
 	mkdir -p $(OUTDIR)/pdf-build/$(dir $(1)) $$(dir $$@)
-	latexmk -xelatex -interaction=nonstopmode -halt-on-error \
+	latexmk $$$$(head -1 $(basename $(1)).tex | grep -q 'program = pdflatex' && echo -pdf || echo -xelatex) \
+	  -interaction=nonstopmode -halt-on-error \
 	  -outdir=$(OUTDIR)/pdf-build/$(dir $(1)) $(basename $(1)).tex > $(OUTDIR)/pdf-build/$(basename $(1)).latexmk.txt 2>&1 \
 	  || { tail -20 $(OUTDIR)/pdf-build/$(basename $(1)).log; exit 1; }
 	mv $(OUTDIR)/pdf-build/$(basename $(1)).pdf $$@
